@@ -32,6 +32,8 @@ Options:
   --url="http://..."       Mirrored avatar page (default: "http://localhost:3003/avatar/current/embed.html")
   --width=N                Frame width (default: ${FRAME.width})
   --height=N               Frame height (default: ${FRAME.height})
+  --motion=file.vrma       Also save the avatar's pose of every frame as VRMA (frame k of
+                           the file = frame k of the video; for editing in Blender)
 
 Requires the render server to be running, since it serves the avatar mirror.
         `);
@@ -46,11 +48,18 @@ Requires the render server to be running, since it serves the avatar mirror.
     // Тот же кадр, что у сервера: ширина рассчитана на разведённые руки.
     const width = parseInt(args.width) || FRAME.width;
     const height = parseInt(args.height) || FRAME.height;
+    // Без пути `--motion` ничего бы не включил, а человек ждал бы файл.
+    if ('motion' in args && !args.motion) {
+        console.error('[Headless] --motion требует путь: --motion=animation.vrma');
+        process.exit(1);
+    }
+    const motionOutput = args.motion || null;
 
     console.log(`[Headless] Starting render process...`);
     console.log(`[Headless] Glosses: ${glosses.join(', ')}`);
     console.log(`[Headless] Avatar: ${avatar}`);
     console.log(`[Headless] Output: ${output}`);
+    if (motionOutput) console.log(`[Headless] Motion: ${motionOutput}`);
 
     const hasGPU = fs.existsSync('/dev/nvidia0');
     console.log(`[Headless] GPU mode: ${hasGPU ? 'NVIDIA (EGL)' : 'ANGLE SwiftShader (CPU)'}`);
@@ -111,7 +120,7 @@ Requires the render server to be running, since it serves the avatar mirror.
         console.log(`[Headless] Triggering animation and recording...`);
         const dataUrl = await page.evaluate(async (config) => {
             return await window.startHeadlessRender(config);
-        }, { glosses, avatar, background });
+        }, { glosses, avatar, background, motion: motionOutput ? 'vrma' : null });
 
         if (!dataUrl || typeof dataUrl !== 'string') {
             throw new Error('Render failed: no data returned from browser');
@@ -147,6 +156,20 @@ Requires the render server to be running, since it serves the avatar mirror.
             } catch (e) {
                 console.error(`[Headless] FFmpeg conversion failed. Keeping WebM file instead.`);
                 fs.renameSync(tempWebm, output.replace(/\.mp4$/i, '.webm'));
+            }
+        }
+
+        // Движение забираем тем же кодом, что и сервер (vrma.js подгружаем только
+        // по требованию: без флага CLI от него не зависит). Сбой — предупреждение,
+        // видео уже сохранено.
+        if (motionOutput) {
+            try {
+                const { exportMotion } = await import('../server/motion-request.js');
+                const { buildVrma, motionFromPayload } = await import('../server/vrma.js');
+                const exported = await exportMotion(page, motionOutput, { motionFromPayload, buildVrma });
+                if (exported) console.log(`[Headless] Motion saved to: ${motionOutput}`);
+            } catch (e) {
+                console.warn(`[Headless] Motion was not saved: ${e.message}`);
             }
         }
 
