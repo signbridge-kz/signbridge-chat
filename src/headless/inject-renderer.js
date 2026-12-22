@@ -373,12 +373,25 @@
      * irrelevant because it happens before the first captured frame.
      */
     async function warmAnimationCache(widget, preloadedUrls) {
-        const blobUrls = [...(preloadedUrls || new Map()).values()].filter(Boolean);
+        // Каждый клип — один раз. С prod-v1.0.81 у каждого жеста своя временная
+        // ссылка на файл, и повтор жеста в тексте — новый ключ карты при той же
+        // blob-ссылке. Повтор уже в кэше, кэш не растёт, и ожидание ниже
+        // стояло полный таймаут: 91 повтор в пятиминутном куске — полчаса
+        // впустую и падение по таймауту рендера (22.12.2026).
+        const blobUrls = [...new Set([...(preloadedUrls || new Map()).values()].filter(Boolean))];
         if (blobUrls.length === 0 || !widget.currentVrm) return;
+
+        // Ключ кэша — тот же, что берёт сам виджет (loadAnimation): постоянный
+        // удалённый адрес файла, у старых сборок — сама blob-ссылка.
+        const manager = widget.downloadManager;
+        const cacheKey = manager && typeof manager.remoteFor === 'function'
+            ? (blobUrl) => manager.remoteFor(blobUrl)
+            : (blobUrl) => blobUrl;
 
         reportProgress(30, 'Загружаем 3D-данные из подсознания (S3)...');
 
         for (const blobUrl of blobUrls) {
+            if (widget.animationCache.has(cacheKey(blobUrl))) continue;
             const sizeBefore = widget.animationCache.size;
             try {
                 widget.playAnimationFromUrl(blobUrl).catch(() => {});
