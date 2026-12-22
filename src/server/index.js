@@ -3,6 +3,15 @@ import './load-env.js'; // must stay first: modules below read config at import 
 import { tasksInFlight as countTasksInFlight } from './task-slots.js';
 import { gpuUnavailableMessage, probeGpuAccess } from './gpu-access.js';
 import { cacheLanguageId, parseLanguageId, renderLanguageId } from './sign-language.js';
+import { buildVrma, motionFromPayload } from './vrma.js';
+import {
+    MOTION_CONTENT_TYPE,
+    MOTION_VRMA,
+    chooseDownload,
+    exportMotion,
+    parseMotion,
+    taskHasMotion,
+} from './motion-request.js';
 
 import express from 'express';
 import puppeteer from 'puppeteer';
@@ -469,6 +478,20 @@ function cachedVideo(cacheKey) {
     return null;
 }
 
+/**
+ * Движение (VRMA) того же рендера в кеше: рядом с видео, под тем же ключом.
+ *
+ * Ключ не зависит от `motion`: руки двух рендеров одного текста совпадают, но
+ * моргание случайно (Math.random в виджете), а губы расходятся на десятые доли
+ * веса. Поэтому .vrma кладётся в кеш только вместе со своим видео, а видео без
+ * движения убирает старый .vrma ключа — пара в кеше всегда от одного рендера.
+ * Вытесняется тем же LRU, что и видео.
+ */
+function cachedMotion(cacheKey) {
+    const candidate = path.join(CACHE_DIR, `${cacheKey}.vrma`);
+    return fs.existsSync(candidate) ? candidate : null;
+}
+
 async function pruneCache() {
     try {
         const files = await fs.promises.readdir(CACHE_DIR);
@@ -741,6 +764,9 @@ async function generateVideoCore(glosses, avatar, background, userAgent, onProgr
                         ? planning.tailSeconds
                         : DEFAULT_TAIL_SECONDS,
                     subtitles: planning.subtitles || null,
+                    // Снять позу аватара по кадрам (VRMA) — только когда о ней
+                    // просили; без флага страница ничего лишнего не делает.
+                    motion: planning.motion === MOTION_VRMA ? MOTION_VRMA : null,
                     renderProfile: { hasGPU, encoderMaxQueueSize, frameAudit: resolveFrameAudit() }
                 }),
                 new Promise((_, reject) => {
@@ -775,7 +801,20 @@ async function generateVideoCore(glosses, avatar, background, userAgent, onProgr
         await fs.promises.writeFile(videoPath, buffer);
 
         console.log(`[Server] Готово: ${path.basename(videoPath)}, ${Math.round(buffer.length / 1048576)} МБ`);
-        return { videoPath, ext, mime };
+
+        // Движение забираем, пока страница жива (браузер закроется в finally).
+        // Имя то же, что у видео, — файлы живут и умирают вместе. Сбой тут
+        // видео не роняет: exportMotion отвечает null, и задача идёт без движения.
+        let motionPath = null;
+        if (planning.motion === MOTION_VRMA) {
+            const exported = await exportMotion(
+                page,
+                path.join(TEMP_DIR, `render_${requestId}.vrma`),
+                { motionFromPayload, buildVrma },
+            );
+            motionPath = exported ? exported.path : null;
+        }
+        return { videoPath, ext, mime, motionPath };
 
     } finally {
         if (browser) await browser.close();
@@ -826,6 +865,9 @@ app.post('/api/v1/video/generate', async (req, res) => {
             await fs.promises
                 .copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`))
                 .catch(() => {});
+            // Движения этот путь не снимает: старый .vrma ключа — от другого
+            // рендера, в паре с новым видео он врал бы (см. cachedMotion).
+            await fs.promises.unlink(path.join(CACHE_DIR, `${cacheKey}.vrma`)).catch(() => {});
             await pruneCache();
         }
 
@@ -1074,6 +1116,14 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
     if (background && (typeof background !== 'string' || background.length > 50)) {
         return res.status(400).json({ error: 'invalid background' });
     }
+    // Движение (VRMA) — только асинхронный путь: синхронный ответ это один файл,
+    // и отдать из него второй некуда. Поле лежит в req.body и поэтому едет
+    // дальше вместе с задачей — и соседу при передаче, и в task.requestBody.
+    const motionRequest = parseMotion(req.body.motion);
+    if (!motionRequest.ok) {
+        return res.status(400).json({ error: motionRequest.error });
+    }
+    const motion = motionRequest.motion;
 
     // Аватар называем по имени до всего остального: ключ кэша, сосед, которому
     // может уйти задача, и страница рендера должны знать одного и того же.
@@ -1224,11 +1274,20 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
             const cacheKey = renderAvatar
                 ? getCacheKey({ glosses, avatar: renderAvatar, background, mode, ...hints })
                 : null;
+            // С `motion` попаданием считаем только пару «видео + движение»:
+            // одно видео без файла отдало бы готовую задачу без того, что
+            // человек ждёт для правки в Blender. Движения в кеше нет (видео
+            // клали рендеры без `motion`) — рендерим заново, и обе записи
+            // лягут в кеш. Портал просит движение у каждого куска, так что без
+            // этого повторный кусок лекции всегда шёл бы на карту.
             const cachePath = cacheKey ? cachedVideo(cacheKey) : null;
+            const cachedMotionPath = cacheKey && motion ? cachedMotion(cacheKey) : null;
 
-            if (cachePath) {
-                console.log(`[Cache] Hit for key: ${cacheKey}`);
+            if (cachePath && (!motion || cachedMotionPath)) {
+                console.log(`[Cache] Hit for key: ${cacheKey}${cachedMotionPath ? ' (с движением)' : ''}`);
                 task.finalFilePath = cachePath;
+                // Путь в CACHE_DIR: cleanupTask удаляет движение только из TEMP_DIR.
+                task.motionPath = cachedMotionPath;
                 task.downloadUrl = `/api/v1/video/cache/${path.basename(cachePath)}`;
                 task.status = 'completed';
                 task.progress = 100;
@@ -1236,7 +1295,12 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
 
                 if (task.sseResponse) {
 
-                    task.sseResponse.write(`data: ${JSON.stringify({ progress: 100, message: 'Готово (из кэша)!', downloadUrl: task.downloadUrl })}\n\n`);
+                    task.sseResponse.write(`data: ${JSON.stringify({
+                        progress: 100,
+                        message: 'Готово (из кэша)!',
+                        downloadUrl: task.downloadUrl,
+                        ...(taskHasMotion(task) ? { motion: true } : {}),
+                    })}\n\n`);
                     task.sseResponse.end();
                 }
                 return; // Early exit on cache hit
@@ -1339,6 +1403,7 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
                 renderPlan: task.renderPlan,
                 renderTimeoutMs: task.renderTimeoutMs,
                 mode: mode,
+                motion,
                 onBrowserReady: (instance) => { task.browser = instance; },
                 ...hints
             });
@@ -1347,7 +1412,17 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
             if (cacheKey) {
                 try {
                     await fs.promises.copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`));
-                    console.log(`[Cache] Saved new entry: ${cacheKey}`);
+                    // Пара «видео + движение» в кеше — всегда от одного рендера:
+                    // видео без движения убирает старый .vrma этого ключа (его
+                    // могло пережить вытесненное видео), иначе губы и моргание
+                    // из файла разошлись бы с роликом.
+                    const cachedMotionFile = path.join(CACHE_DIR, `${cacheKey}.vrma`);
+                    if (result.motionPath) {
+                        await fs.promises.copyFile(result.motionPath, cachedMotionFile);
+                    } else {
+                        await fs.promises.unlink(cachedMotionFile).catch(() => {});
+                    }
+                    console.log(`[Cache] Saved new entry: ${cacheKey}${result.motionPath ? ' (с движением)' : ''}`);
                     await pruneCache();
                 } catch (cacheErr) {
                     console.error('[Cache] Save error:', cacheErr);
@@ -1357,12 +1432,20 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
 
             task.finalFilePath = result.videoPath;
             task.otherFilePath = null;
+            // Файл движения (если снялся) — рядом с видео в TEMP_DIR; уйдёт
+            // вместе с ним (cleanupTask, LRU-уборка).
+            task.motionPath = result.motionPath || null;
             task.downloadUrl = `/api/v1/video/cache/${cacheKey}.${result.ext}`;
             task.status = 'completed';
 
             if (task.sseResponse) {
 
-                task.sseResponse.write(`data: ${JSON.stringify({ progress: 100, message: 'Готово!', downloadUrl: task.downloadUrl })}\n\n`);
+                task.sseResponse.write(`data: ${JSON.stringify({
+                    progress: 100,
+                    message: 'Готово!',
+                    downloadUrl: task.downloadUrl,
+                    ...(taskHasMotion(task) ? { motion: true } : {}),
+                })}\n\n`);
                 task.sseResponse.end();
             }
             
@@ -1437,7 +1520,9 @@ app.get('/api/v1/video/status/:taskId', async (req, res) => {
         downloadUrl: task.downloadUrl,
         status: task.status,
         error: task.errorMessage || null,
-        worker: WORKER_ID || null
+        worker: WORKER_ID || null,
+        // Есть файл движения — скачать можно `download/:taskId?format=vrma`.
+        ...(task.status === 'completed' && taskHasMotion(task) ? { motion: true } : {})
     };
     res.write(`data: ${JSON.stringify(initialState)}\n\n`);
 
@@ -1476,6 +1561,10 @@ async function cleanupTask(taskId) {
         // Копия без подписи — такой же временный файл.
         if (task.cleanFilePath && task.cleanFilePath.includes(TEMP_DIR) && fs.existsSync(task.cleanFilePath)) {
             await fs.promises.unlink(task.cleanFilePath);
+        }
+        // Движение живёт и умирает вместе с видео задачи.
+        if (task.motionPath && task.motionPath.includes(TEMP_DIR) && fs.existsSync(task.motionPath)) {
+            await fs.promises.unlink(task.motionPath);
         }
     } catch(e) { console.error('Cleanup error:', e); }
     tasks.delete(taskId);
@@ -1701,6 +1790,17 @@ app.get('/api/v1/video/download/:taskId', async (req, res) => {
             return pipeFromOwner(req, res, `${owner}/api/v1/video/download/${taskId}${query}`)
                 .catch(() => res.status(502).json({ error: 'owner_unreachable' }));
         }
+    }
+
+    // `?format=vrma` — не видео, а движение аватара (VRMA); без параметра всё как раньше.
+    const choice = chooseDownload(task, taskId, req.query.format);
+    if (choice.kind === 'error') {
+        return res.status(choice.status).json(choice.body);
+    }
+    if (choice.kind === 'motion') {
+        // Тип задаём сами: по расширению .vrma Express отдал бы octet-stream.
+        res.setHeader('Content-Type', MOTION_CONTENT_TYPE);
+        return res.download(choice.path, choice.filename);
     }
 
     if (!task || !task.finalFilePath) {

@@ -129,7 +129,7 @@ curl -H 'X-API-Key: dev-key' -H 'content-type: application/json' \
 | `POST` | `/api/v1/video/generate` | синхронно, отдаёт видео телом ответа |
 | `POST` | `/api/v1/video/generate-async` | ставит задачу, возвращает `taskId` |
 | `GET` | `/api/v1/video/status/:taskId` | SSE с прогрессом |
-| `GET` | `/api/v1/video/download/:taskId` | готовый файл |
+| `GET` | `/api/v1/video/download/:taskId` | готовый файл; `?format=vrma` — поза аватара по кадрам (VRMA), если задачу просили с `motion` |
 | `POST` | `/api/v1/video/cancel/:taskId` | остановить рендер |
 | `POST` | `/api/v1/video/preview` | только предпросмотр глосс, без рендера |
 | `GET` | `/api/v1/video/cache/<файл>` | готовый файл из общего кэша |
