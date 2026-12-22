@@ -80,6 +80,11 @@ export function chooseDownload(task, taskId, format, exists = fs.existsSync) {
  * @returns {{ path: string, bytes: number, frames: number } | null}
  */
 export async function exportMotion(page, filePath, { motionFromPayload, buildVrma }) {
+    // Пишем во временный файл и только целиком переименовываем в `filePath`.
+    // В CLI (`--motion=anim.vrma`) по этому пути может лежать файл прошлого
+    // прогона: сбой этого прогона не должен его стирать, а недописанный файл —
+    // выдавать себя за готовый.
+    const partPath = `${filePath}.part`;
     try {
         const payload = await page.evaluate(() => window.takeHeadlessMotion?.() ?? null);
         if (!payload) {
@@ -88,7 +93,8 @@ export async function exportMotion(page, filePath, { motionFromPayload, buildVrm
         }
         const motion = motionFromPayload(payload);
         const file = buildVrma(motion);
-        await fs.promises.writeFile(filePath, file);
+        await fs.promises.writeFile(partPath, file);
+        await fs.promises.rename(partPath, filePath);
         console.log(
             `[Server] Движение: ${path.basename(filePath)}, ` +
             `${(file.length / 1048576).toFixed(1)} МБ, кадров ${motion.frameCount}`,
@@ -96,8 +102,8 @@ export async function exportMotion(page, filePath, { motionFromPayload, buildVrm
         return { path: filePath, bytes: file.length, frames: motion.frameCount };
     } catch (err) {
         console.warn(`[Server] Движение не собралось, задача без него: ${err && err.message}`);
-        // Недописанный файл не оставляем лежать в TEMP_DIR: удалит его только LRU.
-        await fs.promises.unlink(filePath).catch(() => {});
+        // Убираем только свой недописанный файл; чужой `filePath` не трогаем.
+        await fs.promises.unlink(partPath).catch(() => {});
         return null;
     }
 }

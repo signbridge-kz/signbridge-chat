@@ -478,6 +478,20 @@ function cachedVideo(cacheKey) {
     return null;
 }
 
+/**
+ * Движение (VRMA) того же рендера в кеше: рядом с видео, под тем же ключом.
+ *
+ * Ключ не зависит от `motion`: руки двух рендеров одного текста совпадают, но
+ * моргание случайно (Math.random в виджете), а губы расходятся на десятые доли
+ * веса. Поэтому .vrma кладётся в кеш только вместе со своим видео, а видео без
+ * движения убирает старый .vrma ключа — пара в кеше всегда от одного рендера.
+ * Вытесняется тем же LRU, что и видео.
+ */
+function cachedMotion(cacheKey) {
+    const candidate = path.join(CACHE_DIR, `${cacheKey}.vrma`);
+    return fs.existsSync(candidate) ? candidate : null;
+}
+
 async function pruneCache() {
     try {
         const files = await fs.promises.readdir(CACHE_DIR);
@@ -851,6 +865,9 @@ app.post('/api/v1/video/generate', async (req, res) => {
             await fs.promises
                 .copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`))
                 .catch(() => {});
+            // Движения этот путь не снимает: старый .vrma ключа — от другого
+            // рендера, в паре с новым видео он врал бы (см. cachedMotion).
+            await fs.promises.unlink(path.join(CACHE_DIR, `${cacheKey}.vrma`)).catch(() => {});
             await pruneCache();
         }
 
@@ -1257,15 +1274,20 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
             const cacheKey = renderAvatar
                 ? getCacheKey({ glosses, avatar: renderAvatar, background, mode, ...hints })
                 : null;
-            // Кэш хранит только видео, а движение в нём не лежит: попадание
-            // отдало бы готовую задачу без файла, которого человек ждёт для
-            // правки в Blender. Поэтому с `motion` рендерим заново (видео
-            // выйдет то же и перезапишет запись кэша).
-            const cachePath = cacheKey && !motion ? cachedVideo(cacheKey) : null;
+            // С `motion` попаданием считаем только пару «видео + движение»:
+            // одно видео без файла отдало бы готовую задачу без того, что
+            // человек ждёт для правки в Blender. Движения в кеше нет (видео
+            // клали рендеры без `motion`) — рендерим заново, и обе записи
+            // лягут в кеш. Портал просит движение у каждого куска, так что без
+            // этого повторный кусок лекции всегда шёл бы на карту.
+            const cachePath = cacheKey ? cachedVideo(cacheKey) : null;
+            const cachedMotionPath = cacheKey && motion ? cachedMotion(cacheKey) : null;
 
-            if (cachePath) {
-                console.log(`[Cache] Hit for key: ${cacheKey}`);
+            if (cachePath && (!motion || cachedMotionPath)) {
+                console.log(`[Cache] Hit for key: ${cacheKey}${cachedMotionPath ? ' (с движением)' : ''}`);
                 task.finalFilePath = cachePath;
+                // Путь в CACHE_DIR: cleanupTask удаляет движение только из TEMP_DIR.
+                task.motionPath = cachedMotionPath;
                 task.downloadUrl = `/api/v1/video/cache/${path.basename(cachePath)}`;
                 task.status = 'completed';
                 task.progress = 100;
@@ -1273,7 +1295,12 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
 
                 if (task.sseResponse) {
 
-                    task.sseResponse.write(`data: ${JSON.stringify({ progress: 100, message: 'Готово (из кэша)!', downloadUrl: task.downloadUrl })}\n\n`);
+                    task.sseResponse.write(`data: ${JSON.stringify({
+                        progress: 100,
+                        message: 'Готово (из кэша)!',
+                        downloadUrl: task.downloadUrl,
+                        ...(taskHasMotion(task) ? { motion: true } : {}),
+                    })}\n\n`);
                     task.sseResponse.end();
                 }
                 return; // Early exit on cache hit
@@ -1385,7 +1412,17 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
             if (cacheKey) {
                 try {
                     await fs.promises.copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`));
-                    console.log(`[Cache] Saved new entry: ${cacheKey}`);
+                    // Пара «видео + движение» в кеше — всегда от одного рендера:
+                    // видео без движения убирает старый .vrma этого ключа (его
+                    // могло пережить вытесненное видео), иначе губы и моргание
+                    // из файла разошлись бы с роликом.
+                    const cachedMotionFile = path.join(CACHE_DIR, `${cacheKey}.vrma`);
+                    if (result.motionPath) {
+                        await fs.promises.copyFile(result.motionPath, cachedMotionFile);
+                    } else {
+                        await fs.promises.unlink(cachedMotionFile).catch(() => {});
+                    }
+                    console.log(`[Cache] Saved new entry: ${cacheKey}${result.motionPath ? ' (с движением)' : ''}`);
                     await pruneCache();
                 } catch (cacheErr) {
                     console.error('[Cache] Save error:', cacheErr);

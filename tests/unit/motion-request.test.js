@@ -237,5 +237,18 @@ describe('забрать запись со страницы', () => {
         expect(warn).toHaveBeenCalledTimes(4);
         expect(warn.mock.calls[0][0]).toMatch(/размеры не сходятся/);
         expect(fs.existsSync(target)).toBe(false);
+        expect(fs.existsSync(`${target}.part`)).toBe(false);
+    });
+
+    it('сбой не стирает файл прошлого прогона по тому же пути (CLI --motion)', async () => {
+        const target = path.join(dir, 'anim.vrma');
+        fs.writeFileSync(target, 'прошлый прогон');
+
+        vrma.motionFromPayload.mockReturnValue({ frameCount: 1 });
+        vrma.buildVrma.mockImplementation(() => { throw new Error('нет hips'); });
+        expect(await exportMotion(pageWith({}), target, vrma)).toBeNull();
+
+        expect(fs.readFileSync(target, 'utf8')).toBe('прошлый прогон');
+        expect(fs.existsSync(`${target}.part`)).toBe(false);
     });
 });
