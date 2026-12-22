@@ -16,6 +16,8 @@
  * Contract with the server:
  *   window.headlessRendererReady === true   → script evaluated
  *   window.startHeadlessRender(config)      → resolves to a webm data URL
+ *   window.takeHeadlessMotion()             → поза аватара по кадрам (VRMA) или null;
+ *                                             только если render шёл с config.motion === 'vrma'
  *   window.reportProgress(percent, message) → optional, exposed by puppeteer
  */
 (function () {
@@ -68,6 +70,225 @@
             }
         }
     }
+
+    // ── Движение (VRMA) ───────────────────────────────────────────────
+    //
+    // Рядом с видео можно снять ПОЗУ аватара в каждом кадре — для правки в
+    // Blender. Склеить её из исходных клипов нельзя: переходы, обводы рук,
+    // кроссфейды, паузы, скорости и губы виджет считает на лету, в хранилище
+    // их нет. Зато итог каждого кадра лежит в нормализованных костях three-vrm
+    // и весах выражений — их и читаем. Формат payload — контракт с
+    // src/server/vrma.js (motionFromPayload). Секция без зависимостей от
+    // остальной страницы: tests/unit/motion-capture.test.js вынимает её из
+    // текста файла и гоняет на поддельном VRM.
+
+    /** Кости humanoid в порядке three-vrm (VRMHumanBoneList). Список зашит, а
+     *  не взят у аватара: нужны именно НОРМАЛИЗОВАННЫЕ узлы, и отсутствующую
+     *  у модели кость `getNormalizedBoneNode` честно отдаёт как null. */
+    const HUMAN_BONE_NAMES = [
+        'hips', 'spine', 'chest', 'upperChest', 'neck', 'head', 'leftEye', 'rightEye', 'jaw',
+        'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'leftToes',
+        'rightUpperLeg', 'rightLowerLeg', 'rightFoot', 'rightToes',
+        'leftShoulder', 'leftUpperArm', 'leftLowerArm', 'leftHand',
+        'rightShoulder', 'rightUpperArm', 'rightLowerArm', 'rightHand',
+        'leftThumbMetacarpal', 'leftThumbProximal', 'leftThumbDistal',
+        'leftIndexProximal', 'leftIndexIntermediate', 'leftIndexDistal',
+        'leftMiddleProximal', 'leftMiddleIntermediate', 'leftMiddleDistal',
+        'leftRingProximal', 'leftRingIntermediate', 'leftRingDistal',
+        'leftLittleProximal', 'leftLittleIntermediate', 'leftLittleDistal',
+        'rightThumbMetacarpal', 'rightThumbProximal', 'rightThumbDistal',
+        'rightIndexProximal', 'rightIndexIntermediate', 'rightIndexDistal',
+        'rightMiddleProximal', 'rightMiddleIntermediate', 'rightMiddleDistal',
+        'rightRingProximal', 'rightRingIntermediate', 'rightRingDistal',
+        'rightLittleProximal', 'rightLittleIntermediate', 'rightLittleDistal',
+    ];
+
+    /** Сколько байт base64 за раз: кратно трём, чтобы куски склеивались без
+     *  промежуточных «=», и укладывается в ~32 КБ — `fromCharCode.apply` на
+     *  всём буфере (миллионы байт) упёрся бы в предел стека. */
+    const BASE64_CHUNK_BYTES = 32766;
+
+    /** Байты → base64. Кодируем кусками: бинарной строки на весь буфер (для
+     *  пятиминутного куска это ~8 МБ) в памяти не заводим. */
+    function bytesToBase64(bytes) {
+        const parts = [];
+        for (let at = 0; at < bytes.length; at += BASE64_CHUNK_BYTES) {
+            const piece = bytes.subarray(at, Math.min(at + BASE64_CHUNK_BYTES, bytes.length));
+            parts.push(btoa(String.fromCharCode.apply(null, piece)));
+        }
+        return parts.join('');
+    }
+
+    /**
+     * Растущий буфер кадров: Float32Array, который удваивается, когда кончилось
+     * место. Массив обычных чисел на пятиминутный кусок (9000 кадров × 220
+     * чисел) весил бы в разы больше и грузил бы сборщик мусора на каждом кадре
+     * записи.
+     */
+    function createFrameColumn(stride, initialFrames) {
+        let data = new Float32Array(stride * (initialFrames || 1024));
+        let frames = 0;
+        return {
+            /** Занять место под следующий кадр, вернуть смещение в `data`. */
+            reserve() {
+                if ((frames + 1) * stride > data.length) {
+                    const bigger = new Float32Array(Math.max(data.length * 2, stride));
+                    bigger.set(data);
+                    data = bigger;
+                }
+                return stride * frames++;
+            },
+            /** Буфер читать только ПОСЛЕ reserve(): при росте он подменяется. */
+            get data() { return data; },
+            get frames() { return frames; },
+            /** Записанные кадры как байты (little-endian на всех наших платформах). */
+            bytes() { return new Uint8Array(data.buffer, 0, frames * stride * 4); },
+        };
+    }
+
+    /**
+     * Кости для записи: имя, родитель, положение в покое — по контракту.
+     *
+     * Родитель — ближайший предок ИЗ ЭТОГО ЖЕ списка: у нормализованных узлов
+     * three-vrm пропущенные кости (нет upperChest — плечо вешается на chest)
+     * уже учтены в `node.parent`, но подниматься по цепочке всё равно надо:
+     * между ними могут оказаться служебные узлы. Порядок — hips первым и
+     * родитель раньше ребёнка (так читает файл Blender-аддон); внутри этого —
+     * порядок VRMHumanBoneList, чтобы файлы разных аватаров были схожи.
+     */
+    function collectMotionBones(vrm) {
+        const humanoid = vrm && vrm.humanoid;
+        if (!humanoid || typeof humanoid.getNormalizedBoneNode !== 'function') {
+            throw new Error('у аватара нет humanoid.getNormalizedBoneNode');
+        }
+        const nodeByName = new Map();
+        const nameByNode = new Map();
+        for (const name of HUMAN_BONE_NAMES) {
+            const node = humanoid.getNormalizedBoneNode(name);
+            if (node) {
+                nodeByName.set(name, node);
+                nameByNode.set(node, name);
+            }
+        }
+        if (!nodeByName.has('hips')) throw new Error('у аватара нет кости hips');
+
+        const parentOf = new Map();
+        for (const [name, node] of nodeByName) {
+            if (name === 'hips') continue;
+            let up = node.parent;
+            while (up && !nameByNode.has(up)) up = up.parent;
+            // Кость без предка из списка в файл не берём: положение в покое у неё
+            // считалось бы от чужого узла, и пересчитать его нечем.
+            if (up) parentOf.set(name, nameByNode.get(up));
+        }
+
+        const order = ['hips'];
+        const placed = new Set(order);
+        for (let moved = true; moved;) {
+            moved = false;
+            for (const name of HUMAN_BONE_NAMES) {
+                if (placed.has(name) || !parentOf.has(name) || !placed.has(parentOf.get(name))) continue;
+                order.push(name);
+                placed.add(name);
+                moved = true;
+            }
+        }
+        const skipped = nodeByName.size - order.length;
+        if (skipped > 0) console.warn(`[Headless] Движение: костей без предка пропущено ${skipped}`);
+
+        const restPose = humanoid.normalizedRestPose || null;
+        const bones = order.map((name) => {
+            const node = nodeByName.get(name);
+            const rest = restPose && restPose[name] && restPose[name].position;
+            // Нет таблицы покоя (старая сборка three-vrm) — берём положение узла
+            // как есть: запись создаётся ДО проигрывания, пока аватар стоит в покое.
+            const position = Array.isArray(rest) && rest.length >= 3
+                ? [Number(rest[0]), Number(rest[1]), Number(rest[2])]
+                : [node.position.x, node.position.y, node.position.z];
+            return { name, parent: name === 'hips' ? null : parentOf.get(name), rest: position };
+        });
+        return { bones, nodes: order.map((name) => nodeByName.get(name)) };
+    }
+
+    /** Имена выражений аватара. Нет менеджера выражений — пусто: движение без
+     *  губ и моргания лучше, чем никакого. */
+    function collectMotionExpressions(vrm) {
+        const manager = vrm && vrm.expressionManager;
+        if (!manager || !manager.expressions) return [];
+        const names = [];
+        const seen = new Set();
+        for (const expression of manager.expressions) {
+            const name = expression && expression.expressionName;
+            if (typeof name === 'string' && name && !seen.has(name)) {
+                seen.add(name);
+                names.push(name);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Запись позы по кадрам. `capture()` зовут РОВНО раз на кадр, который уходит
+     * в видео; `payload()` отдаёт то, что ждёт `motionFromPayload` на сервере.
+     */
+    function createMotionRecorder(vrm, fps, avatarName) {
+        // Float32Array пишется в порядке байтов платформы, а файл ждёт little-endian.
+        if (new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1) {
+            throw new Error('платформа big-endian');
+        }
+        const { bones, nodes } = collectMotionBones(vrm);
+        const expressionNames = collectMotionExpressions(vrm);
+        const manager = vrm.expressionManager;
+        const rotations = createFrameColumn(bones.length * 4);
+        const hips = createFrameColumn(3);
+        const weights = createFrameColumn(expressionNames.length);
+        const hipsNode = nodes[0];
+
+        return {
+            get frames() { return rotations.frames; },
+            boneCount: bones.length,
+            expressionCount: expressionNames.length,
+            capture() {
+                const at = rotations.reserve();
+                const hipsAt = hips.reserve();
+                const weightsAt = weights.reserve();
+                const rot = rotations.data;
+                for (let i = 0; i < nodes.length; i++) {
+                    const q = nodes[i].quaternion;
+                    const o = at + i * 4;
+                    rot[o] = q.x; rot[o + 1] = q.y; rot[o + 2] = q.z; rot[o + 3] = q.w;
+                }
+                const hp = hips.data;
+                hp[hipsAt] = hipsNode.position.x;
+                hp[hipsAt + 1] = hipsNode.position.y;
+                hp[hipsAt + 2] = hipsNode.position.z;
+                const wd = weights.data;
+                for (let i = 0; i < expressionNames.length; i++) {
+                    const value = manager.getValue(expressionNames[i]);
+                    wd[weightsAt + i] = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+                }
+            },
+            payload() {
+                return {
+                    version: 1,
+                    fps,
+                    frameCount: rotations.frames,
+                    metaVersion: String((vrm.meta && vrm.meta.metaVersion) ?? '0'),
+                    avatar: avatarName || null,
+                    bones,
+                    rotations: bytesToBase64(rotations.bytes()),
+                    hips: bytesToBase64(hips.bytes()),
+                    expressions: expressionNames.map((name) => ({ name })),
+                    weights: bytesToBase64(weights.bytes()),
+                };
+            },
+        };
+    }
+
+    /** Законченная запись, ждущая, пока сервер её заберёт (takeHeadlessMotion). */
+    let finishedMotion = null;
+
+    // ── /Движение (VRMA) ──────────────────────────────────────────────
 
     // ── Avatar readiness ──────────────────────────────────────────────
 
@@ -292,8 +513,24 @@
 
         const widget = await getWidget();
 
+        // Невостребованная запись прошлого рендера на этой странице не нужна.
+        finishedMotion = null;
+
         // 1. Avatar
-        await ensureAvatar(widget, avatar);
+        const vrm = await ensureAvatar(widget, avatar);
+
+        // Движение для VRMA. Список костей собираем сейчас, до проигрывания:
+        // пока аватар стоит в покое, а не в позе прогрева. Любой сбой — только
+        // предупреждение: видео важнее, оно идёт как без флага.
+        let motion = null;
+        if (config.motion === 'vrma') {
+            try {
+                motion = createMotionRecorder(vrm, FRAMERATE, widget.currentAvatarName || avatar || null);
+                console.log(`[Headless] Движение: записываем позу, костей ${motion.boneCount}, выражений ${motion.expressionCount}`);
+            } catch (e) {
+                console.warn('[Headless] Движение не записывается, видео идёт без него:', e && e.message);
+            }
+        }
 
         // 2. Background
         applyBackground(widget, background);
@@ -886,6 +1123,24 @@
                     }
 
                     if (isEncoding) {
+                        // Поза кадра — СЕЙЧАС. Виджет только что сделал свой
+                        // тик (mixer → выражения → vrm.update → render), и до
+                        // ближайшего await ни кости, ни веса никто не тронет;
+                        // ниже идут await'ы (снимок холста), на которых
+                        // постороннее продолжение виджета могло бы успеть
+                        // сбросить позу, а картинка уже нарисована. Условие то
+                        // же, что у кадра ниже (`isEncoding`), и кадр, снятый
+                        // тут, уходит в кодек с этим же номером: один вызов на
+                        // один кадр видео, ни лишних, ни пропущенных.
+                        if (motion) {
+                            try {
+                                motion.capture();
+                            } catch (e) {
+                                motion = null;
+                                console.warn('[Headless] Движение: снять позу не вышло, запись выключена:', e && e.message);
+                            }
+                        }
+
                         // Меш мог не доехать до кадра — проверяем по числу
                         // отрисовок и, если их меньше обычного, рисуем ещё раз.
                         const renderInfo = widget.renderer.info && widget.renderer.info.render;
@@ -1151,6 +1406,18 @@
             console.log(`[Headless] Paused ${totalHeldMs}ms of recording while waiting on the network`);
         }
 
+        // Запись принимаем, только если кадров в ней РОВНО столько же, сколько
+        // в видео: кадр k движения обязан быть кадром k видео, и «почти
+        // совпало» хуже, чем отсутствие файла.
+        if (motion) {
+            if (motion.frames === frameCount) {
+                finishedMotion = motion;
+            } else {
+                console.warn(`[Headless] Движение: кадров ${motion.frames}, а в видео ${frameCount} — движение отброшено`);
+            }
+            motion = null;
+        }
+
         const buffer = muxer.target.buffer;
         const blob = new Blob([buffer], { type: useMp4 ? 'video/mp4' : 'video/webm' });
 
@@ -1242,6 +1509,24 @@
         } catch (error) {
             console.error('[Headless] Render function error:', error);
             throw error;
+        }
+    };
+
+    /**
+     * Забрать записанное движение (одноразово): сервер зовёт после
+     * startHeadlessRender. null — движение не просили или оно сломалось.
+     * Буферы после выдачи отпускаем: это мегабайты, а страница живёт ещё
+     * до закрытия браузера.
+     */
+    window.takeHeadlessMotion = () => {
+        const recorded = finishedMotion;
+        finishedMotion = null;
+        if (!recorded) return null;
+        try {
+            return recorded.payload();
+        } catch (e) {
+            console.warn('[Headless] Движение: упаковать не вышло:', e && e.message);
+            return null;
         }
     };
 
